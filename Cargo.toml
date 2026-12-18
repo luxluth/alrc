@@ -11,7 +11,9 @@ readme = "README.md"
 keywords = ["lrc", "lyrics", "parser"]
 
 [dependencies]
+quick-xml = "0.42.0"
 serde = { version = "1.0.230", features = ["derive"], optional = true }
+yaml-rust2 = "0.13.2"
 
 [features]
 default = []

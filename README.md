@@ -1,15 +1,10 @@
-# Advanced Lyrics File
+# `alrc` — Unified Lyrics & Advanced LRC Parser
 
-What does this add to the `lrc` base format ?
+A Rust library for parsing, validating, converting, and serializing synchronized lyrics across multiple formats:
 
-- Named Markers
-- Vocals
-- Instrumental Line Check
-- Custom Tags
-
-Those new additions don’t by any mean break previous specification of the
-format. The compatibility with `A2 extension` is preserved and is even
-supported in the vocals. Chained timestamps are also supported.
+- **LRC / ALRC** (`.lrc`, `.alrc`) — Standard LRC, A2 syllable/word extensions, chained timestamps, Named Markers, Vocals, Instrumental checks, and Custom Tags.
+- **TTML** (`.ttml`) — Timed Text Markup Language (Apple Music / BetterLyrics / `lrc.red` style) with `<div>` sections, `<p>` lines, word/syllable `<span>`s, and `<span ttm:role="x-bg">` background vocals.
+- **Lyricsfile 1.0** (`.lyricsfile.yaml`) — Strict YAML 1.2 subset validation (rejects duplicate keys, aliases, custom tags, and invalid timings), word-level sync, and plain lyrics.
 
 ## Installation
 
@@ -17,74 +12,83 @@ supported in the vocals. Chained timestamps are also supported.
 cargo add alrc
 ```
 
-> Use the `serde` feature to add support for serde serialization and deserialization
+> Enable the `serde` feature to add `Serialize` and `Deserialize` support to all types:
+> `cargo add alrc --features serde`
 
+## Quick Start (`Lyrics::parse`)
 
-## Named Markers
+Use `Lyrics::parse` to auto-detect the format (LRC/ALRC, TTML, or Lyricsfile) and parse into a unified `Lyrics` structure that preserves end times, background vocals, singers, sections, and plain lyrics:
 
-Those aim to provide a context for the lyric line.
-An use case can be for the singer that sing the line
+```rust
+use alrc::{Lyrics, LyricsFormat};
+use std::time::Duration;
 
-**Named Marker Example**
+let input = "[00:10.00] Hello world\n[00:15.50] Goodbye";
+let lyrics = Lyrics::parse(input).unwrap();
+
+assert_eq!(lyrics.format, LyricsFormat::Lrc);
+let active = lyrics.active_lines_at(Duration::from_secs(12));
+assert_eq!(active[0].text, "Hello world");
+```
+
+You can also use the format-specific modules directly:
+
+- `alrc::alrc::AdvancedLrc` (re-exported as `alrc::AdvancedLrc`)
+- `alrc::ttml::TtmlLyrics`
+- `alrc::lyricsfile::LyricsFile`
+
+---
+
+## ALRC Format Additions
+
+What does `alrc` add to the `lrc` base format?
+
+- Named Markers
+- Vocals
+- Instrumental Line Check
+- Custom Tags
+
+Those additions do not break the base LRC specification. Compatibility with the `A2` extension is preserved and supported in vocals, and chained timestamps are supported.
+
+### Named Markers
+
+Named markers provide context for subsequent lyric lines (e.g. the active singer).
 
 ```lrc
 {@singer:The Name Of The Singer}
 ```
 
-The marker will be represented with the key `singer` and
-value `The Name Of The Singer`
-
-Each time a new Markers is encounter by the parser the current marker
-value is changed.
-
-**Named Marker Change Example**
+The marker is represented with key `singer` and value `The Name Of The Singer`. Each time a new marker is encountered, the active marker changes:
 
 ```lrc
 {@singer:Childish Gambino}
 
 [00:15.84] Cody LaRae
 [00:19.30] He had a break
-[00:22.75] He's findin' out
-[00:25.92] That nobody gives a fuck
-[00:29.68] I did my job
-[00:32.91] I paid my dues
-[00:36.13] Love is for fools
-[00:39.33] 'Cause nobody gives a fuck
 
 {@singer:VOCALS}
 
 [00:45.54] (No one, no one)
-
-...
 ```
 
-## Vocals
+### Vocals
 
-Vocals are background voices other than the main artist voice.
-Most of the times, they are represented between parenthesis to signify
-that they are not important.
-
-**Example of vocals**
+Vocals are background voices other than the main artist voice:
 
 ```lrc
-...
-
 [00:52.71] {#vocal:No one} nobody gives a fuck
-...
 ```
 
-A single single line can have multiples vocals
+A single line can have multiple vocals, and vocals also support `A2` inline timestamps.
 
-## Instrumental Line Check
+### Instrumental Line Check
 
-Any line that contains only `#INSTRUMENTAL` is consider as a line where
-there is a long instrumental pause.
+Any line containing only `#INSTRUMENTAL` is marked as an instrumental pause (`is_instrumental = true`):
 
 ```lrc
 [00:50.07] #INSTRUMENTAL
 ```
 
-## Custom Tags
+### Custom Tags
 
-Now with this parser, tags does not matter to it. Therefore, you can create any
-tag that suite your needs.
+Any `[key:value]` metadata tag is accepted and stored in `metadata`.

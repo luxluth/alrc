@@ -1,675 +1,762 @@
 #![warn(missing_docs)]
-//! # Advanced Lyrics File
-//!
-//! What does this add to the `lrc` base format ?
-//!
-//! - Named Markers
-//! - Vocals
-//! - Instrumental Line Check
-//! - Custom Tags
-//!
-//! Those new additions don’t by any mean break previous specification of the
-//! format. The compatibility with `A2 extension` is preserved and is even
-//! supported in the vocals. Chained timestamps are also supported.
-//!
-//! ## Named Markers
-//!
-//! Those aim to provide a context for the lyric line.
-//! An use case can be for the singer that sing the line
-//!
-//! **Named Marker Example**
-//!
-//! ```lrc
-//! {@singer:The Name Of The Singer}
-//! ```
-//!
-//! The marker will be represented with the key `singer` and
-//! value `The Name Of The Singer`
-//!
-//! Each time a new Markers is encounter by the parser the current marker
-//! value is changed.
-//!
-//! **Named Marker Change Example**
-//!
-//! ```lrc
-//! {@singer:Childish Gambino}
-//!
-//! [00:15.84] Cody LaRae
-//! [00:19.30] He had a break
-//! [00:22.75] He's findin' out
-//! [00:25.92] That nobody gives a fuck
-//! [00:29.68] I did my job
-//! [00:32.91] I paid my dues
-//! [00:36.13] Love is for fools
-//! [00:39.33] 'Cause nobody gives a fuck
-//!
-//! {@singer:VOCALS}
-//!
-//! [00:45.54] (No one, no one)
-//!
-//! ...
-//! ```
-//!
-//! ## Vocals
-//!
-//! Vocals are background voices other than the main artist voice.
-//! Most of the times, they are represented between parenthesis to signify
-//! that they are not important.
-//!
-//! **Example of vocals**
-//!
-//! ```lrc
-//! ...
-//!
-//! [00:52.71] {#vocal:No one} nobody gives a fuck
-//! ...
-//! ```
-//!
-//! A single line can have multiple vocals.
-//!
-//! ## Instrumental Line Check
-//!
-//! Any line that contains only `#INSTRUMENTAL` is considered as a line where
-//! there is a long instrumental pause.
-//!
-//! ```lrc
-//! [00:50.07] #INSTRUMENTAL
-//! ```
-//!
-//! ## Custom Tags
-//!
-//! Now with this parser, tags do not matter to it. Therefore, you can create any
-//! tag that suits your needs.
-
+#![doc = include_str!("../README.md")]
 #![doc(issue_tracker_base_url = "https://github.com/luxluth/alrc/issues/")]
 
+pub mod alrc;
+pub mod lyricsfile;
+pub mod ttml;
+
+pub use alrc::{
+    AdvancedLrc, Line, Marker, Metadata, ParseError, ParseErrorKind, RawTimestamp, Syllable, Vocal,
+};
+
+use crate::lyricsfile::{LyricsFile, LyricsFileError, LyricsLine, LyricsMetadata, LyricsWord};
+use crate::ttml::{
+    TtmlAgent, TtmlDiv, TtmlError, TtmlLine, TtmlLyrics, TtmlMetadata, TtmlSpan, TtmlVocal,
+};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fmt, time::Duration};
+use std::collections::HashMap;
+use std::fmt;
+use std::time::Duration;
 
-/// HashMap that stores key-value pairs of metadata attributes.
-pub type Metadata = HashMap<String, String>;
+/// Detected or requested lyrics file format.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LyricsFormat {
+    /// Standard LRC or Advanced LRC (`.lrc` / `.alrc`).
+    Lrc,
+    /// Timed Text Markup Language (`.ttml`).
+    Ttml,
+    /// Lyricsfile 1.0 YAML (`.lyricsfile.yaml`).
+    LyricsFile,
+}
 
-/// Error returned when parsing LRC/ALRC input fails.
+/// Unified error returned by [`Lyrics::parse`] and [`Lyrics::parse_as`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseError {
-    /// 1-based line number where the error occurred.
-    pub line: usize,
-    /// Specific reason the parse failed.
-    pub kind: ParseErrorKind,
+pub enum LyricsError {
+    /// Error from the LRC/ALRC parser.
+    Lrc(ParseError),
+    /// Error from the TTML parser.
+    Ttml(TtmlError),
+    /// Error from the Lyricsfile YAML parser.
+    LyricsFile(LyricsFileError),
 }
 
-impl ParseError {
-    fn new(line: usize, kind: ParseErrorKind) -> Self {
-        Self { line, kind }
-    }
-}
-
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "line {}: {}", self.line, self.kind)
-    }
-}
-
-impl std::error::Error for ParseError {}
-
-/// Specific category of a [`ParseError`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ParseErrorKind {
-    /// A timestamp could not be parsed or has out-of-range fields.
-    InvalidTimestamp(String),
-    /// A metadata or marker tag is malformed.
-    InvalidTag(String),
-    /// A non-empty lyric line is missing a leading `[mm:ss]` timestamp.
-    MissingTimestamp,
-    /// A `{#vocal:...}` tag is unclosed or malformed.
-    InvalidVocal(String),
-    /// An `[offset:...]` metadata value is not a valid signed integer.
-    InvalidOffset(String),
-}
-
-impl fmt::Display for ParseErrorKind {
+impl fmt::Display for LyricsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ParseErrorKind::InvalidTimestamp(s) => write!(f, "invalid timestamp: {s}"),
-            ParseErrorKind::InvalidTag(s) => write!(f, "invalid tag: {s}"),
-            ParseErrorKind::MissingTimestamp => write!(f, "missing leading timestamp"),
-            ParseErrorKind::InvalidVocal(s) => write!(f, "invalid vocal tag: {s}"),
-            ParseErrorKind::InvalidOffset(s) => write!(f, "invalid offset value: {s}"),
+            LyricsError::Lrc(e) => write!(f, "LRC parse error: {e}"),
+            LyricsError::Ttml(e) => write!(f, "TTML parse error: {e}"),
+            LyricsError::LyricsFile(e) => write!(f, "Lyricsfile parse error: {e}"),
         }
     }
 }
 
-/// Marker used to denote context for subsequent lyric lines.
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Marker {
-    /// Named marker (`{@key:value}`).
-    Named(String, String),
-    /// No active marker.
-    Empty,
-}
+impl std::error::Error for LyricsError {}
 
-impl fmt::Display for Marker {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Marker::Named(key, value) => write!(f, "[MARKER:Named({key})] {value}"),
-            Marker::Empty => write!(f, "[MARKER:Empty]"),
-        }
+impl From<ParseError> for LyricsError {
+    fn from(e: ParseError) -> Self {
+        Self::Lrc(e)
     }
 }
 
-/// A chunk of lyric text that starts at a specific timestamp.
+impl From<TtmlError> for LyricsError {
+    fn from(e: TtmlError) -> Self {
+        Self::Ttml(e)
+    }
+}
+
+impl From<LyricsFileError> for LyricsError {
+    fn from(e: LyricsFileError) -> Self {
+        Self::LyricsFile(e)
+    }
+}
+
+/// Unified metadata across LRC, TTML, and Lyricsfile formats.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LyricsInfo {
+    /// Track title.
+    pub title: Option<String>,
+    /// Primary artist(s).
+    pub artist: Option<String>,
+    /// Album name.
+    pub album: Option<String>,
+    /// Primary language (ISO 639-1 or BCP 47).
+    pub language: Option<String>,
+    /// Track duration.
+    pub duration: Option<Duration>,
+    /// Global timing offset in milliseconds.
+    pub offset_ms: Option<i64>,
+    /// Whether the track is purely instrumental.
+    pub instrumental: bool,
+    /// Songwriters (from TTML).
+    pub songwriters: Vec<String>,
+    /// Vocalist/agent definitions (`id -> kind`, from TTML).
+    pub agents: HashMap<String, String>,
+    /// Additional format-specific metadata tags.
+    pub extra: HashMap<String, String>,
+}
+
+/// A timed word or syllable segment within a [`LyricLine`] or [`LyricVocal`].
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Syllable {
-    /// Syllable text.
+pub struct LyricWord {
+    /// Segment text (including relevant whitespace).
     pub text: String,
-    /// Time at which the syllable is pronounced.
-    pub start: RawTimestamp,
+    /// Segment start time.
+    pub start: Duration,
+    /// Optional segment end time.
+    pub end: Option<Duration>,
 }
 
-impl Syllable {
-    fn parse_many(input: &str, start_time: RawTimestamp) -> Vec<Self> {
-        let mut syllables = Vec::new();
-        let mut current_text = String::new();
-        let mut current_time = start_time;
-        let mut rest = input;
-
-        while !rest.is_empty() {
-            if let Some(lt_idx) = rest.find('<') {
-                current_text.push_str(&rest[..lt_idx]);
-                let after_lt = &rest[lt_idx + 1..];
-                if let Some(gt_idx) = after_lt.find('>') {
-                    let candidate = &after_lt[..gt_idx];
-                    if let Ok(ts) = RawTimestamp::parse_inner(candidate) {
-                        if !current_text.is_empty() {
-                            syllables.push(Syllable {
-                                text: std::mem::take(&mut current_text),
-                                start: current_time,
-                            });
-                        }
-                        current_time = ts;
-                        rest = &after_lt[gt_idx + 1..];
-                        continue;
-                    }
-                }
-                // Not a valid inline timestamp; keep `<` as literal text.
-                current_text.push('<');
-                rest = after_lt;
-            } else {
-                current_text.push_str(rest);
-                break;
-            }
-        }
-
-        if !current_text.is_empty() {
-            syllables.push(Syllable {
-                text: current_text,
-                start: current_time,
-            });
-        }
-
-        syllables
-    }
-}
-
-fn join_syllables(syllables: &[Syllable]) -> String {
-    let mut out = String::new();
-    for s in syllables {
-        out.push_str(&s.text);
-    }
-    out
-}
-
-fn format_syllables(syllables: &[Syllable], line_time: RawTimestamp) -> String {
-    let mut out = String::new();
-    for (idx, s) in syllables.iter().enumerate() {
-        if idx > 0 || s.start != line_time {
-            out.push('<');
-            out.push_str(&s.start.to_string());
-            out.push('>');
-        }
-        out.push_str(&s.text);
-    }
-    out
-}
-
-/// Background vocal container.
+/// A background vocal attached to a [`LyricLine`].
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Vocal {
-    /// Global vocal text.
+pub struct LyricVocal {
+    /// Full vocal text.
     pub text: String,
-    /// Time at which the vocal starts.
-    pub time: RawTimestamp,
-    /// Timed syllables within the vocal.
-    pub syllables: Vec<Syllable>,
+    /// Vocal start time.
+    pub start: Duration,
+    /// Optional vocal end time.
+    pub end: Option<Duration>,
+    /// Timed words or syllables within the vocal.
+    pub words: Vec<LyricWord>,
 }
 
-impl Vocal {
-    fn parse(input: &str, start_time: RawTimestamp) -> Self {
-        let syllables = Syllable::parse_many(input, start_time);
-        let text = join_syllables(&syllables);
-        let time = syllables.first().map(|s| s.start).unwrap_or(start_time);
-        Self {
-            text,
-            time,
-            syllables,
-        }
-    }
-}
-
-/// A single timed lyric line.
+/// A unified synchronized lyric line.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Line {
-    /// Active [`Marker`] for this line.
-    pub marker: Marker,
-    /// Timed [`Syllable`]s for this line.
-    pub syllables: Vec<Syllable>,
-    /// Plain text of the line (with `{#vocal:...}` and `<...>` tags stripped).
+pub struct LyricLine {
+    /// Line start time.
+    pub start: Duration,
+    /// Optional line end time (present in TTML and Lyricsfile).
+    pub end: Option<Duration>,
+    /// Complete plain text of the line.
     pub text: String,
-    /// Lyric line start timestamp.
-    pub time: RawTimestamp,
-    /// Background [`Vocal`]s on this line.
-    pub vocals: Vec<Vocal>,
-    /// 1-based source line number.
-    pub ln: usize,
-    /// Whether this line is an `#INSTRUMENTAL` pause marker.
+    /// Word- or syllable-level timed segments.
+    pub words: Vec<LyricWord>,
+    /// Background vocals on this line.
+    pub vocals: Vec<LyricVocal>,
+    /// Singer or agent identifier (e.g. `"Future"` or `"v1"`).
+    pub singer: Option<String>,
+    /// Song section label (e.g. `"Verse"`, `"Chorus"`).
+    pub section: Option<String>,
+    /// Additional named marker `(key, value)` from ALRC `{@key:value}`.
+    pub marker: Option<(String, String)>,
+    /// Whether this line represents an instrumental pause.
     pub is_instrumental: bool,
 }
 
-/// Parsed LRC/ALRC document container.
+/// Format-agnostic lyrics container supporting LRC/ALRC, TTML, and Lyricsfile 1.0.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AdvancedLrc {
-    /// Lyrics [`Metadata`] tags.
-    pub metadata: Metadata,
-    /// Parsed [`Line`]s.
-    pub lines: Vec<Line>,
+pub struct Lyrics {
+    /// Source format this document was parsed from.
+    pub format: LyricsFormat,
+    /// Unified track and lyrics metadata.
+    pub metadata: LyricsInfo,
+    /// Synchronized lyric lines.
+    pub lines: Vec<LyricLine>,
+    /// Unsynchronized plain lyrics (if provided by the format).
+    pub plain: Option<String>,
 }
 
-impl AdvancedLrc {
-    /// Parse an LRC or ALRC formatted string.
-    pub fn parse(input: &str) -> Result<Self, ParseError> {
-        let mut metadata = Metadata::new();
-        let mut parsed_lines = Vec::new();
-        let mut current_marker = Marker::Empty;
-
-        for (idx, raw_line) in input.lines().enumerate() {
-            let ln = idx + 1;
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-
-            if line.starts_with('{') && line.ends_with('}') {
-                let inner = &line[1..line.len() - 1];
-                let (key, value) = inner.split_once(':').ok_or_else(|| {
-                    ParseError::new(ln, ParseErrorKind::InvalidTag(line.to_string()))
-                })?;
-                if let Some(marker_name) = key.strip_prefix('@') {
-                    if marker_name.is_empty() {
-                        return Err(ParseError::new(
-                            ln,
-                            ParseErrorKind::InvalidTag(line.to_string()),
-                        ));
-                    }
-                    current_marker = Marker::Named(marker_name.to_string(), value.to_string());
-                } else {
-                    return Err(ParseError::new(
-                        ln,
-                        ParseErrorKind::InvalidTag(line.to_string()),
-                    ));
-                }
-                continue;
-            }
-
-            if line.starts_with('[') && !starts_with_timestamp(line) {
-                if !line.ends_with(']') {
-                    return Err(ParseError::new(
-                        ln,
-                        ParseErrorKind::InvalidTag(line.to_string()),
-                    ));
-                }
-                let inner = &line[1..line.len() - 1];
-                let (key, value) = inner.split_once(':').ok_or_else(|| {
-                    ParseError::new(ln, ParseErrorKind::InvalidTag(line.to_string()))
-                })?;
-                if key.is_empty() {
-                    return Err(ParseError::new(
-                        ln,
-                        ParseErrorKind::InvalidTag(line.to_string()),
-                    ));
-                }
-                metadata.insert(key.to_string(), value.to_string());
-                continue;
-            }
-
-            parsed_lines.extend(Self::parse_line(line, &current_marker, ln)?);
-        }
-
-        Ok(Self {
-            metadata,
-            lines: parsed_lines,
-        })
+impl Lyrics {
+    /// Auto-detect the format of `input` and parse it into [`Lyrics`].
+    pub fn parse(input: &str) -> Result<Self, LyricsError> {
+        let format = detect_format(input);
+        Self::parse_as(input, format)
     }
 
-    fn parse_line(line: &str, current_marker: &Marker, ln: usize) -> Result<Vec<Line>, ParseError> {
-        let (times, remaining) = RawTimestamp::parse_many(line, ln)?;
-        if times.is_empty() {
-            return Err(ParseError::new(ln, ParseErrorKind::MissingTimestamp));
+    /// Parse `input` using an explicit [`LyricsFormat`].
+    pub fn parse_as(input: &str, format: LyricsFormat) -> Result<Self, LyricsError> {
+        match format {
+            LyricsFormat::Lrc => Ok(AdvancedLrc::parse(input)?.into()),
+            LyricsFormat::Ttml => Ok(TtmlLyrics::parse(input)?.into()),
+            LyricsFormat::LyricsFile => Ok(LyricsFile::parse(input)?.into()),
         }
-
-        let (clean_text, vocal_strs) = extract_vocals(remaining, ln)?;
-        let is_instrumental = clean_text == "#INSTRUMENTAL";
-
-        let mut lines = Vec::with_capacity(times.len());
-        for time in times {
-            let vocals = vocal_strs.iter().map(|v| Vocal::parse(v, time)).collect();
-            let syllables = Syllable::parse_many(&clean_text, time);
-            let plain_text = join_syllables(&syllables);
-
-            lines.push(Line {
-                marker: current_marker.clone(),
-                syllables,
-                text: plain_text,
-                time,
-                vocals,
-                ln,
-                is_instrumental,
-            });
-        }
-
-        Ok(lines)
     }
 
-    /// Sort all lyric lines chronologically by their start timestamp.
-    pub fn sort_lines(&mut self) {
-        self.lines.sort_by_key(|line| line.time);
-    }
-
-    /// Shift all line, syllable, and vocal timestamps by `offset_ms` milliseconds.
+    /// Return all lines active at `position`.
     ///
-    /// Positive values delay timestamps; negative values advance them (clamped at `00:00.000`).
-    pub fn shift_timestamps(&mut self, offset_ms: i64) {
-        for line in &mut self.lines {
-            line.time = line.time.shifted_ms(offset_ms);
-            for syl in &mut line.syllables {
-                syl.start = syl.start.shifted_ms(offset_ms);
+    /// Lines with an explicit `end` are active while `start <= position < end`.
+    /// Lines without `end` are active from `start` until the next line's `start`.
+    pub fn active_lines_at(&self, position: Duration) -> Vec<&LyricLine> {
+        let mut active = Vec::new();
+        for (idx, line) in self.lines.iter().enumerate() {
+            if position < line.start {
+                continue;
             }
-            for vocal in &mut line.vocals {
-                vocal.time = vocal.time.shifted_ms(offset_ms);
-                for syl in &mut vocal.syllables {
-                    syl.start = syl.start.shifted_ms(offset_ms);
-                }
-            }
-        }
-    }
-
-    /// Apply the `[offset:+/-ms]` metadata tag if present, then remove it from `metadata`.
-    ///
-    /// Per the LRC specification, a positive offset shifts lyrics earlier (subtracts `offset` ms),
-    /// and a negative offset shifts lyrics later (adds `|offset|` ms).
-    pub fn apply_offset(&mut self) -> Result<(), ParseError> {
-        if let Some(raw_offset) = self.metadata.get("offset").cloned() {
-            let offset_ms: i64 = raw_offset
-                .trim()
-                .parse()
-                .map_err(|_| ParseError::new(0, ParseErrorKind::InvalidOffset(raw_offset)))?;
-            self.shift_timestamps(-offset_ms);
-            self.metadata.remove("offset");
-        }
-        Ok(())
-    }
-
-    /// Serialize this document back into LRC/ALRC format.
-    pub fn to_lrc(&self) -> String {
-        let mut out = String::new();
-
-        let mut meta_keys: Vec<&String> = self.metadata.keys().collect();
-        meta_keys.sort();
-        for key in meta_keys {
-            if let Some(val) = self.metadata.get(key) {
-                out.push('[');
-                out.push_str(key);
-                out.push(':');
-                out.push_str(val);
-                out.push_str("]\n");
-            }
-        }
-
-        if !self.metadata.is_empty() && !self.lines.is_empty() {
-            out.push('\n');
-        }
-
-        let mut last_marker = Marker::Empty;
-        for line in &self.lines {
-            if line.marker != last_marker {
-                if let Marker::Named(k, v) = &line.marker {
-                    out.push_str("{@");
-                    out.push_str(k);
-                    out.push(':');
-                    out.push_str(v);
-                    out.push_str("}\n");
-                }
-                last_marker = line.marker.clone();
-            }
-
-            out.push('[');
-            out.push_str(&line.time.to_string());
-            out.push(']');
-
-            let body = if line.syllables.is_empty() {
-                line.text.clone()
-            } else {
-                format_syllables(&line.syllables, line.time)
+            let is_active = match line.end {
+                Some(end) => position < end,
+                None => self
+                    .lines
+                    .get(idx + 1)
+                    .map(|next| position < next.start)
+                    .unwrap_or(true),
             };
-
-            if !body.is_empty() {
-                out.push(' ');
-                out.push_str(&body);
+            if is_active {
+                active.push(line);
             }
+        }
+        active
+    }
 
-            for vocal in &line.vocals {
-                out.push_str(" {#vocal:");
-                let vocal_body = if vocal.syllables.is_empty() {
-                    vocal.text.clone()
+    /// Convert to [`AdvancedLrc`].
+    pub fn to_alrc(&self) -> AdvancedLrc {
+        let mut metadata = Metadata::new();
+        if let Some(ref title) = self.metadata.title {
+            metadata.insert("ti".to_string(), title.clone());
+        }
+        if let Some(ref artist) = self.metadata.artist {
+            metadata.insert("ar".to_string(), artist.clone());
+        }
+        if let Some(ref album) = self.metadata.album {
+            metadata.insert("al".to_string(), album.clone());
+        }
+        if let Some(ref lang) = self.metadata.language {
+            metadata.insert("lang".to_string(), lang.clone());
+        }
+        if let Some(dur) = self.metadata.duration {
+            let ts = RawTimestamp::from_duration(dur);
+            metadata.insert(
+                "length".to_string(),
+                format!("{:02}:{:02}", ts.minutes, ts.seconds),
+            );
+        }
+        if let Some(offset) = self.metadata.offset_ms {
+            metadata.insert("offset".to_string(), offset.to_string());
+        }
+        for (k, v) in &self.metadata.extra {
+            metadata.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+
+        let lines = self
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| {
+                let time = RawTimestamp::from_duration(line.start);
+                let marker = if let Some(ref singer) = line.singer {
+                    Marker::Named("singer".to_string(), singer.clone())
+                } else if let Some((ref k, ref v)) = line.marker {
+                    Marker::Named(k.clone(), v.clone())
                 } else {
-                    format_syllables(&vocal.syllables, line.time)
+                    Marker::Empty
                 };
-                out.push_str(&vocal_body);
-                out.push('}');
-            }
 
-            out.push('\n');
-        }
+                let syllables = if line.words.is_empty() {
+                    if line.text.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Syllable {
+                            text: line.text.clone(),
+                            start: time,
+                        }]
+                    }
+                } else {
+                    line.words
+                        .iter()
+                        .map(|w| Syllable {
+                            text: w.text.clone(),
+                            start: RawTimestamp::from_duration(w.start),
+                        })
+                        .collect()
+                };
 
-        out
-    }
-}
+                let vocals = line
+                    .vocals
+                    .iter()
+                    .map(|v| {
+                        let v_time = RawTimestamp::from_duration(v.start);
+                        let v_syls = if v.words.is_empty() {
+                            vec![Syllable {
+                                text: v.text.clone(),
+                                start: v_time,
+                            }]
+                        } else {
+                            v.words
+                                .iter()
+                                .map(|w| Syllable {
+                                    text: w.text.clone(),
+                                    start: RawTimestamp::from_duration(w.start),
+                                })
+                                .collect()
+                        };
+                        Vocal {
+                            text: v.text.clone(),
+                            time: v_time,
+                            syllables: v_syls,
+                        }
+                    })
+                    .collect();
 
-impl fmt::Display for AdvancedLrc {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_lrc())
-    }
-}
-
-fn starts_with_timestamp(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    if !trimmed.starts_with('[') {
-        return false;
-    }
-    if let Some(close) = trimmed.find(']') {
-        let inner = &trimmed[1..close];
-        if let Some((mins, _)) = inner.split_once(':') {
-            return !mins.is_empty() && mins.bytes().all(|b| b.is_ascii_digit());
-        }
-    }
-    false
-}
-
-fn extract_vocals(input: &str, ln: usize) -> Result<(String, Vec<String>), ParseError> {
-    const PREFIX: &str = "{#vocal:";
-    let mut text = String::new();
-    let mut vocals = Vec::new();
-    let mut rest = input.trim();
-
-    while let Some(start) = rest.find(PREFIX) {
-        let before = rest[..start].trim_end();
-        if !before.is_empty() {
-            if !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(before);
-        }
-
-        let after_prefix = &rest[start + PREFIX.len()..];
-        let end = after_prefix.find('}').ok_or_else(|| {
-            ParseError::new(ln, ParseErrorKind::InvalidVocal(after_prefix.to_string()))
-        })?;
-        vocals.push(after_prefix[..end].to_string());
-        rest = after_prefix[end + 1..].trim_start();
-    }
-
-    if !rest.is_empty() {
-        if !text.is_empty() {
-            text.push(' ');
-        }
-        text.push_str(rest);
-    }
-
-    Ok((text, vocals))
-}
-
-/// LRC timestamp (`mm:ss` or `mm:ss.xx` / `mm:ss.xxx`).
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
-pub struct RawTimestamp {
-    /// Timestamp minutes.
-    pub minutes: u32,
-    /// Timestamp seconds (`0..=59`).
-    pub seconds: u8,
-    /// Normalized milliseconds (`0..=999`).
-    pub millis: Option<u16>,
-}
-
-impl Ord for RawTimestamp {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.to_duration().cmp(&other.to_duration())
-    }
-}
-
-impl PartialOrd for RawTimestamp {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl RawTimestamp {
-    /// Construct a [`RawTimestamp`] from a [`Duration`].
-    pub fn from_duration(duration: Duration) -> Self {
-        let total_ms = duration.as_millis() as u64;
-        let minutes = (total_ms / 60_000) as u32;
-        let seconds = ((total_ms % 60_000) / 1_000) as u8;
-        let ms = (total_ms % 1_000) as u16;
-        Self {
-            minutes,
-            seconds,
-            millis: Some(ms),
-        }
-    }
-
-    /// Convert timestamp to [`Duration`].
-    pub fn to_duration(&self) -> Duration {
-        let total_ms = (self.minutes as u64 * 60 + self.seconds as u64) * 1_000
-            + self.millis.unwrap_or(0) as u64;
-        Duration::from_millis(total_ms)
-    }
-
-    /// Return a new timestamp shifted by `offset_ms` milliseconds, clamped at zero.
-    pub fn shifted_ms(&self, offset_ms: i64) -> Self {
-        let current = self.to_duration().as_millis() as i128;
-        let shifted = (current + offset_ms as i128).max(0) as u64;
-        Self::from_duration(Duration::from_millis(shifted))
-    }
-
-    fn parse_inner(inner: &str) -> Result<Self, String> {
-        let (min_str, sec_part) = inner
-            .split_once(':')
-            .ok_or_else(|| format!("expected 'mm:ss' in '{inner}'"))?;
-
-        if min_str.is_empty() || !min_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("invalid minutes in '{inner}'"));
-        }
-        let minutes: u32 = min_str
-            .parse()
-            .map_err(|_| format!("minutes overflow in '{inner}'"))?;
-
-        let (sec_str, millis) = match sec_part.split_once('.') {
-            Some((s, ms_str)) => {
-                if ms_str.is_empty()
-                    || ms_str.len() > 3
-                    || !ms_str.bytes().all(|b| b.is_ascii_digit())
-                {
-                    return Err(format!("invalid fractional seconds in '{inner}'"));
+                Line {
+                    marker,
+                    syllables,
+                    text: line.text.clone(),
+                    time,
+                    vocals,
+                    ln: idx + 1,
+                    is_instrumental: line.is_instrumental,
                 }
-                let raw: u16 = ms_str
-                    .parse()
-                    .map_err(|_| format!("invalid milliseconds in '{inner}'"))?;
-                let normalized = match ms_str.len() {
-                    1 => raw * 100,
-                    2 => raw * 10,
-                    3 => raw,
-                    _ => unreachable!(),
-                };
-                (s, Some(normalized))
-            }
-            None => (sec_part, None),
+            })
+            .collect();
+
+        AdvancedLrc { metadata, lines }
+    }
+
+    /// Convert to [`LyricsFile`].
+    pub fn to_lyricsfile(&self) -> LyricsFile {
+        let lines = if self.metadata.instrumental {
+            Vec::new()
+        } else {
+            self.lines
+                .iter()
+                .map(|line| LyricsLine {
+                    text: line.text.clone(),
+                    start_ms: line.start.as_millis() as u64,
+                    end_ms: line.end.map(|d| d.as_millis() as u64),
+                    words: line
+                        .words
+                        .iter()
+                        .map(|w| LyricsWord {
+                            text: w.text.clone(),
+                            start_ms: w.start.as_millis() as u64,
+                            end_ms: w.end.map(|d| d.as_millis() as u64),
+                        })
+                        .collect(),
+                })
+                .collect()
         };
 
-        if sec_str.is_empty() || !sec_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("invalid seconds in '{inner}'"));
-        }
-        let seconds: u8 = sec_str
-            .parse()
-            .map_err(|_| format!("seconds overflow in '{inner}'"))?;
-        if seconds >= 60 {
-            return Err(format!("seconds must be < 60 in '{inner}'"));
-        }
+        let plain = if self.metadata.instrumental {
+            None
+        } else {
+            self.plain.clone().or_else(|| {
+                if self.lines.is_empty() {
+                    None
+                } else {
+                    Some(
+                        self.lines
+                            .iter()
+                            .map(|l| l.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                }
+            })
+        };
 
-        Ok(Self {
-            minutes,
-            seconds,
-            millis,
-        })
+        LyricsFile {
+            version: "1.0".to_string(),
+            metadata: LyricsMetadata {
+                title: self
+                    .metadata
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Unknown".to_string()),
+                artist: self
+                    .metadata
+                    .artist
+                    .clone()
+                    .unwrap_or_else(|| "Unknown".to_string()),
+                album: self.metadata.album.clone(),
+                duration_ms: self.metadata.duration.map(|d| d.as_millis() as u64),
+                offset_ms: self.metadata.offset_ms,
+                language: self.metadata.language.clone(),
+                instrumental: self.metadata.instrumental,
+            },
+            lines,
+            plain,
+        }
     }
 
-    fn parse_many(input: &str, ln: usize) -> Result<(Vec<Self>, &str), ParseError> {
-        let mut remaining = input.trim_start();
-        let mut timestamps = Vec::new();
-
-        while remaining.starts_with('[') {
-            let close = remaining.find(']').ok_or_else(|| {
-                ParseError::new(ln, ParseErrorKind::InvalidTimestamp(remaining.to_string()))
-            })?;
-            let inner = &remaining[1..close];
-            let ts = Self::parse_inner(inner)
-                .map_err(|e| ParseError::new(ln, ParseErrorKind::InvalidTimestamp(e)))?;
-            timestamps.push(ts);
-            remaining = remaining[close + 1..].trim_start();
+    /// Convert to [`TtmlLyrics`].
+    pub fn to_ttml(&self) -> TtmlLyrics {
+        let mut composer_meta = Vec::new();
+        if let Some(ref artist) = self.metadata.artist {
+            composer_meta.push(("artists".to_string(), artist.clone()));
+        }
+        if let Some(ref album) = self.metadata.album {
+            composer_meta.push(("album".to_string(), album.clone()));
         }
 
-        Ok((timestamps, remaining))
+        let agents = self
+            .metadata
+            .agents
+            .iter()
+            .map(|(id, kind)| TtmlAgent {
+                id: id.clone(),
+                kind: kind.clone(),
+            })
+            .collect();
+
+        let ttml_lines: Vec<TtmlLine> = self
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| {
+                let line_end = line.end.unwrap_or_else(|| {
+                    self.lines
+                        .get(idx + 1)
+                        .map(|n| n.start.max(line.start))
+                        .unwrap_or(line.start)
+                });
+                let spans = words_to_ttml_spans(&line.words, line_end);
+                let background_vocals = line
+                    .vocals
+                    .iter()
+                    .map(|v| {
+                        let v_end = v.end.unwrap_or(line_end);
+                        TtmlVocal {
+                            spans: words_to_ttml_spans(&v.words, v_end),
+                            text: v.text.clone(),
+                        }
+                    })
+                    .collect();
+
+                TtmlLine {
+                    begin: line.start,
+                    end: line_end,
+                    agent: line.singer.clone(),
+                    key: Some(format!("L{}", idx + 1)),
+                    spans,
+                    background_vocals,
+                    text: line.text.clone(),
+                }
+            })
+            .collect();
+
+        let divs = if ttml_lines.is_empty() {
+            Vec::new()
+        } else {
+            vec![TtmlDiv {
+                begin: ttml_lines.first().map(|l| l.begin),
+                end: ttml_lines.last().map(|l| l.end),
+                song_part: None,
+                agent: None,
+                lines: ttml_lines,
+            }]
+        };
+
+        TtmlLyrics {
+            language: self.metadata.language.clone(),
+            timing: Some("Word".to_string()),
+            duration: self.metadata.duration,
+            metadata: TtmlMetadata {
+                title: self.metadata.title.clone(),
+                composer_meta,
+                agents,
+                songwriters: self.metadata.songwriters.clone(),
+            },
+            divs,
+        }
     }
 }
 
-impl fmt::Display for RawTimestamp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.millis {
-            Some(ms) => write!(f, "{:02}:{:02}.{:03}", self.minutes, self.seconds, ms),
-            None => write!(f, "{:02}:{:02}", self.minutes, self.seconds),
+fn words_to_ttml_spans(words: &[LyricWord], fallback_end: Duration) -> Vec<TtmlSpan> {
+    words
+        .iter()
+        .enumerate()
+        .map(|(idx, w)| {
+            let end = w.end.unwrap_or_else(|| {
+                words
+                    .get(idx + 1)
+                    .map(|next| next.start.max(w.start))
+                    .unwrap_or(fallback_end.max(w.start))
+            });
+            let trailing_space = w.text.ends_with(' ');
+            let text = if trailing_space {
+                w.text.trim_end_matches(' ').to_string()
+            } else {
+                w.text.clone()
+            };
+            TtmlSpan {
+                begin: w.start,
+                end,
+                text,
+                trailing_space,
+            }
+        })
+        .collect()
+}
+
+fn detect_format(input: &str) -> LyricsFormat {
+    let trimmed = input.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with('<') {
+        return LyricsFormat::Ttml;
+    }
+
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if l == "---" || l.starts_with("version:") || l.starts_with("metadata:") {
+            return LyricsFormat::LyricsFile;
+        }
+        break;
+    }
+
+    LyricsFormat::Lrc
+}
+
+impl From<AdvancedLrc> for Lyrics {
+    fn from(mut lrc: AdvancedLrc) -> Self {
+        let title = lrc.metadata.remove("ti");
+        let artist = lrc.metadata.remove("ar");
+        let album = lrc.metadata.remove("al");
+        let language = lrc.metadata.remove("lang");
+        let offset_ms = lrc
+            .metadata
+            .remove("offset")
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        let instrumental =
+            !lrc.lines.is_empty() && lrc.lines.iter().all(|line| line.is_instrumental);
+
+        let lines = lrc
+            .lines
+            .into_iter()
+            .map(|line| {
+                let (singer, marker) = match line.marker {
+                    Marker::Named(k, v) if k == "singer" => (Some(v), None),
+                    Marker::Named(k, v) => (None, Some((k, v))),
+                    Marker::Empty => (None, None),
+                };
+
+                let words = line
+                    .syllables
+                    .into_iter()
+                    .map(|s| LyricWord {
+                        text: s.text,
+                        start: s.start.to_duration(),
+                        end: None,
+                    })
+                    .collect();
+
+                let vocals = line
+                    .vocals
+                    .into_iter()
+                    .map(|v| LyricVocal {
+                        text: v.text,
+                        start: v.time.to_duration(),
+                        end: None,
+                        words: v
+                            .syllables
+                            .into_iter()
+                            .map(|s| LyricWord {
+                                text: s.text,
+                                start: s.start.to_duration(),
+                                end: None,
+                            })
+                            .collect(),
+                    })
+                    .collect();
+
+                LyricLine {
+                    start: line.time.to_duration(),
+                    end: None,
+                    text: line.text,
+                    words,
+                    vocals,
+                    singer,
+                    section: None,
+                    marker,
+                    is_instrumental: line.is_instrumental,
+                }
+            })
+            .collect();
+
+        Self {
+            format: LyricsFormat::Lrc,
+            metadata: LyricsInfo {
+                title,
+                artist,
+                album,
+                language,
+                duration: None,
+                offset_ms,
+                instrumental,
+                songwriters: Vec::new(),
+                agents: HashMap::new(),
+                extra: lrc.metadata,
+            },
+            lines,
+            plain: None,
+        }
+    }
+}
+
+impl From<TtmlLyrics> for Lyrics {
+    fn from(ttml: TtmlLyrics) -> Self {
+        let mut artist = None;
+        let mut album = None;
+        let mut extra = HashMap::new();
+
+        for (k, v) in ttml.metadata.composer_meta {
+            match k.as_str() {
+                "artists" => artist = Some(v),
+                "album" => album = Some(v),
+                _ => {
+                    extra.insert(k, v);
+                }
+            }
+        }
+
+        let agents = ttml
+            .metadata
+            .agents
+            .into_iter()
+            .map(|a| (a.id, a.kind))
+            .collect();
+
+        let mut lines = Vec::new();
+        for div in ttml.divs {
+            let section = div.song_part;
+            let div_agent = div.agent;
+
+            for p in div.lines {
+                let text = p.full_text();
+                let singer = p.agent.or_else(|| div_agent.clone());
+                let words = if p.spans.is_empty() {
+                    if text.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![LyricWord {
+                            text: text.clone(),
+                            start: p.begin,
+                            end: Some(p.end),
+                        }]
+                    }
+                } else {
+                    p.spans
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, s)| {
+                            let mut w_text = s.text.clone();
+                            if s.trailing_space && idx + 1 < p.spans.len() {
+                                w_text.push(' ');
+                            }
+                            LyricWord {
+                                text: w_text,
+                                start: s.begin,
+                                end: Some(s.end),
+                            }
+                        })
+                        .collect()
+                };
+
+                let vocals = p
+                    .background_vocals
+                    .into_iter()
+                    .map(|bv| {
+                        let v_text = bv.full_text();
+                        let v_start = bv.begin().unwrap_or(p.begin);
+                        let v_end = bv.end();
+                        let v_words = bv
+                            .spans
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, s)| {
+                                let mut w_text = s.text.clone();
+                                if s.trailing_space && idx + 1 < bv.spans.len() {
+                                    w_text.push(' ');
+                                }
+                                LyricWord {
+                                    text: w_text,
+                                    start: s.begin,
+                                    end: Some(s.end),
+                                }
+                            })
+                            .collect();
+                        LyricVocal {
+                            text: v_text,
+                            start: v_start,
+                            end: v_end,
+                            words: v_words,
+                        }
+                    })
+                    .collect();
+
+                lines.push(LyricLine {
+                    start: p.begin,
+                    end: Some(p.end),
+                    text,
+                    words,
+                    vocals,
+                    singer,
+                    section: section.clone(),
+                    marker: None,
+                    is_instrumental: false,
+                });
+            }
+        }
+
+        Self {
+            format: LyricsFormat::Ttml,
+            metadata: LyricsInfo {
+                title: ttml.metadata.title,
+                artist,
+                album,
+                language: ttml.language,
+                duration: ttml.duration,
+                offset_ms: None,
+                instrumental: false,
+                songwriters: ttml.metadata.songwriters,
+                agents,
+                extra,
+            },
+            lines,
+            plain: None,
+        }
+    }
+}
+
+impl From<LyricsFile> for Lyrics {
+    fn from(lf: LyricsFile) -> Self {
+        let lines = lf
+            .lines
+            .into_iter()
+            .map(|l| LyricLine {
+                start: Duration::from_millis(l.start_ms),
+                end: l.end_ms.map(Duration::from_millis),
+                text: l.text,
+                words: l
+                    .words
+                    .into_iter()
+                    .map(|w| LyricWord {
+                        text: w.text,
+                        start: Duration::from_millis(w.start_ms),
+                        end: w.end_ms.map(Duration::from_millis),
+                    })
+                    .collect(),
+                vocals: Vec::new(),
+                singer: None,
+                section: None,
+                marker: None,
+                is_instrumental: false,
+            })
+            .collect();
+
+        Self {
+            format: LyricsFormat::LyricsFile,
+            metadata: LyricsInfo {
+                title: Some(lf.metadata.title),
+                artist: Some(lf.metadata.artist),
+                album: lf.metadata.album,
+                language: lf.metadata.language,
+                duration: lf.metadata.duration_ms.map(Duration::from_millis),
+                offset_ms: lf.metadata.offset_ms,
+                instrumental: lf.metadata.instrumental,
+                songwriters: Vec::new(),
+                agents: HashMap::new(),
+                extra: HashMap::new(),
+            },
+            lines,
+            plain: lf.plain,
         }
     }
 }
@@ -679,175 +766,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_centiseconds_and_milliseconds_accurately() {
-        let lrc = AdvancedLrc::parse("[01:02.5]\n[01:02.56]\n[01:02.567]\n[01:02]").unwrap();
-        assert_eq!(lrc.lines.len(), 4);
-        assert_eq!(
-            lrc.lines[0].time.to_duration(),
-            Duration::from_millis(62_500)
-        );
-        assert_eq!(
-            lrc.lines[1].time.to_duration(),
-            Duration::from_millis(62_560)
-        );
-        assert_eq!(
-            lrc.lines[2].time.to_duration(),
-            Duration::from_millis(62_567)
-        );
-        assert_eq!(
-            lrc.lines[3].time.to_duration(),
-            Duration::from_millis(62_000)
-        );
-    }
+    fn auto_detects_and_parses_all_formats() {
+        let lrc = Lyrics::parse(include_str!("../examples/sample.lrc")).unwrap();
+        assert_eq!(lrc.format, LyricsFormat::Lrc);
+        assert_eq!(lrc.metadata.title.as_deref(), Some("Like That"));
+        assert!(!lrc.lines.is_empty());
 
-    #[test]
-    fn rejects_invalid_timestamps_without_panicking() {
-        let err = AdvancedLrc::parse("[00:60.00] bad seconds").unwrap_err();
-        assert_eq!(err.line, 1);
-        assert!(matches!(err.kind, ParseErrorKind::InvalidTimestamp(_)));
+        let ttml = Lyrics::parse(include_str!("../examples/FATIGUES - Yel.ttml")).unwrap();
+        assert_eq!(ttml.format, LyricsFormat::Ttml);
+        assert_eq!(ttml.metadata.title.as_deref(), Some("FATIGUES"));
+        assert_eq!(ttml.lines[0].section.as_deref(), Some("Verse"));
+        assert!(ttml.lines[0].end.is_some());
+        assert_eq!(ttml.lines[3].vocals.len(), 1);
 
-        let err = AdvancedLrc::parse("[00:10.] empty frac").unwrap_err();
-        assert!(matches!(err.kind, ParseErrorKind::InvalidTimestamp(_)));
-
-        let err = AdvancedLrc::parse("[00:10.1234] too many digits").unwrap_err();
-        assert!(matches!(err.kind, ParseErrorKind::InvalidTimestamp(_)));
-    }
-
-    #[test]
-    fn rejects_malformed_tags_and_missing_timestamps() {
-        let err = AdvancedLrc::parse("[Chorus]").unwrap_err();
-        assert_eq!(err.line, 1);
-        assert!(matches!(err.kind, ParseErrorKind::InvalidTag(_)));
-
-        let err = AdvancedLrc::parse("[:empty_key]").unwrap_err();
-        assert!(matches!(err.kind, ParseErrorKind::InvalidTag(_)));
-
-        let err = AdvancedLrc::parse("{@}").unwrap_err();
-        assert!(matches!(err.kind, ParseErrorKind::InvalidTag(_)));
-
-        let err = AdvancedLrc::parse("plain untimed line").unwrap_err();
-        assert_eq!(err.kind, ParseErrorKind::MissingTimestamp);
-
-        let err = AdvancedLrc::parse("[00:01.00] {#vocal:unclosed").unwrap_err();
-        assert!(matches!(err.kind, ParseErrorKind::InvalidVocal(_)));
-    }
-
-    #[test]
-    fn parses_chained_timestamps_with_spaces() {
-        let lrc = AdvancedLrc::parse("[00:10.00] [00:20.50] Chorus line").unwrap();
-        assert_eq!(lrc.lines.len(), 2);
-        assert_eq!(
-            lrc.lines[0].time.to_duration(),
-            Duration::from_millis(10_000)
-        );
-        assert_eq!(
-            lrc.lines[1].time.to_duration(),
-            Duration::from_millis(20_500)
-        );
-        assert_eq!(lrc.lines[0].text, "Chorus line");
-        assert_eq!(lrc.lines[1].text, "Chorus line");
-    }
-
-    #[test]
-    fn preserves_non_timestamp_angle_brackets_in_lyrics() {
-        let lrc = AdvancedLrc::parse("[00:05.00] I <3 rust and <00:06.00>A2").unwrap();
-        assert_eq!(lrc.lines[0].text, "I <3 rust and A2");
-        assert_eq!(lrc.lines[0].syllables.len(), 2);
-        assert_eq!(lrc.lines[0].syllables[0].text, "I <3 rust and ");
-        assert_eq!(
-            lrc.lines[0].syllables[0].start.to_duration(),
-            Duration::from_millis(5_000)
-        );
-        assert_eq!(lrc.lines[0].syllables[1].text, "A2");
-        assert_eq!(
-            lrc.lines[0].syllables[1].start.to_duration(),
-            Duration::from_millis(6_000)
-        );
-    }
-
-    #[test]
-    fn parses_vocals_and_collapses_whitespace() {
-        let lrc = AdvancedLrc::parse(
-            "[00:52.71] {#vocal:No <00:53.00>one} nobody gives {#vocal:yeah} a fuck",
-        )
-        .unwrap();
-        let line = &lrc.lines[0];
-        assert_eq!(line.text, "nobody gives a fuck");
-        assert_eq!(line.vocals.len(), 2);
-        assert_eq!(line.vocals[0].text, "No one");
-        assert_eq!(line.vocals[0].syllables.len(), 2);
-        assert_eq!(
-            line.vocals[0].syllables[1].start.to_duration(),
-            Duration::from_millis(53_000)
-        );
-        assert_eq!(line.vocals[1].text, "yeah");
-    }
-
-    #[test]
-    fn handles_markers_comments_and_instrumental() {
-        let input = "\
-# comment
-[ti:Test Song]
-{@singer:Alice}
-[00:10.00] Hello
-[00:20.00] #INSTRUMENTAL
+        let lf_yaml = "\
+version: '1.0'
+metadata:
+  title: 'Test'
+  artist: 'Artist'
+lines:
+  - text: 'Hi there'
+    start_ms: 1000
+    end_ms: 2500
+plain: |
+  Hi there
 ";
-        let lrc = AdvancedLrc::parse(input).unwrap();
-        assert_eq!(
-            lrc.metadata.get("ti").map(String::as_str),
-            Some("Test Song")
-        );
-        assert_eq!(lrc.lines.len(), 2);
-        assert_eq!(
-            lrc.lines[0].marker,
-            Marker::Named("singer".to_string(), "Alice".to_string())
-        );
-        assert!(!lrc.lines[0].is_instrumental);
-        assert!(lrc.lines[1].is_instrumental);
+        let lf = Lyrics::parse(lf_yaml).unwrap();
+        assert_eq!(lf.format, LyricsFormat::LyricsFile);
+        assert_eq!(lf.lines[0].end, Some(Duration::from_millis(2500)));
+        assert_eq!(lf.plain.as_deref(), Some("Hi there\n"));
     }
 
     #[test]
-    fn sorts_lines_and_applies_offset() {
-        let input = "\
-[offset:+500]
-[00:10.00] Second
-[00:00.20] Clamped
-[00:05.00] First
-";
-        let mut lrc = AdvancedLrc::parse(input).unwrap();
-        lrc.sort_lines();
-        assert_eq!(lrc.lines[0].text, "Clamped");
-        assert_eq!(lrc.lines[1].text, "First");
-        assert_eq!(lrc.lines[2].text, "Second");
-
-        lrc.apply_offset().unwrap();
-        assert!(!lrc.metadata.contains_key("offset"));
-        assert_eq!(lrc.lines[0].time.to_duration(), Duration::from_millis(0));
-        assert_eq!(
-            lrc.lines[1].time.to_duration(),
-            Duration::from_millis(4_500)
-        );
-        assert_eq!(
-            lrc.lines[2].time.to_duration(),
-            Duration::from_millis(9_500)
-        );
+    fn active_lines_at_respects_end_times_and_overlaps() {
+        let ttml =
+            Lyrics::parse(include_str!("../examples/Kendrick Lamar - King Kunta.ttml")).unwrap();
+        let active = ttml.active_lines_at(Duration::from_millis(3_000));
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].text, "I got a bone to pick");
     }
 
     #[test]
-    fn round_trips_to_lrc() {
-        let sample = include_str!("../examples/sample.lrc");
-        let parsed = AdvancedLrc::parse(sample).unwrap();
-        let serialized = parsed.to_lrc();
-        let reparsed = AdvancedLrc::parse(&serialized).unwrap();
-        assert_eq!(parsed.metadata, reparsed.metadata);
-        assert_eq!(parsed.lines.len(), reparsed.lines.len());
-        for (a, b) in parsed.lines.iter().zip(reparsed.lines.iter()) {
-            assert_eq!(a.time, b.time);
-            assert_eq!(a.text, b.text);
-            assert_eq!(a.marker, b.marker);
-            assert_eq!(a.vocals, b.vocals);
-            assert_eq!(a.syllables, b.syllables);
-            assert_eq!(a.is_instrumental, b.is_instrumental);
-        }
+    fn cross_converts_via_unified_lyrics() {
+        let ttml = Lyrics::parse(include_str!("../examples/FATIGUES - Yel.ttml")).unwrap();
+        let lf = ttml.to_lyricsfile();
+        assert_eq!(lf.metadata.title, "FATIGUES");
+        assert!(lf.lines[0].end_ms.is_some());
+
+        let reparsed_ttml = ttml.to_ttml();
+        assert_eq!(reparsed_ttml.metadata.title.as_deref(), Some("FATIGUES"));
     }
 }
