@@ -1,4 +1,4 @@
-# `alrc` — Unified Lyrics & Advanced LRC Parser
+# `alrc` — Unified Lyrics and Advanced LRC Parser
 
 A Rust library for parsing, validating, converting, and serializing synchronized lyrics across multiple formats:
 
