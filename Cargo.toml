@@ -1,12 +1,11 @@
 [package]
 name = "alrc"
-version = "0.1.0"
-edition = "2021"
+version = "0.2.0"
+edition = "2024"
 authors = ["luxluth"]
 description = "Advanced Lyrics File Format"
 categories = ["parser-implementations"]
 repository = "https://github.com/luxluth/alrc/"
-rust-version = "1.60"
 license = "MIT"
 readme = "README.md"
 keywords = ["lrc", "lyrics", "parser"]
