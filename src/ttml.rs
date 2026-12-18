@@ -7,11 +7,12 @@
 //! - Word/syllable-level `<span>` elements with inter-span whitespace preservation
 //! - Background vocals via `<span ttm:role="x-bg">`
 
-use crate::{AdvancedLrc, Line, Marker, Metadata, RawTimestamp, Syllable, Vocal};
+use crate::{AdvancedLrc, Line, LyricText, Marker, Metadata, RawTimestamp, Syllable, Vocal};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::io::Cursor;
 use std::time::Duration;
@@ -47,6 +48,32 @@ pub struct TtmlAgent {
     pub id: String,
     /// Agent type (`type`), e.g. `"person"` or `"other"`.
     pub kind: String,
+    /// Optional human-readable name (`<ttm:name>`).
+    pub name: Option<String>,
+}
+
+/// A translated or transliterated line entry (`<text for="L1">`).
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TtmlTranslatedText {
+    /// Main translated or transliterated text (excluding `x-bg` spans).
+    pub text: String,
+    /// Timed spans if the `<text>` element uses word/syllable timing.
+    pub spans: Vec<TtmlSpan>,
+    /// Background vocal translations (`<span ttm:role="x-bg">`), if any.
+    pub background_vocals: Vec<String>,
+}
+
+/// A `<translation>` or `<transliteration>` block in TTML metadata.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TtmlTranslationGroup {
+    /// Language/script tag (`xml:lang`), e.g. `"es"` or `"ja-Latn"`.
+    pub lang: Option<String>,
+    /// Optional `type` attribute (e.g. `"subtitle"`).
+    pub kind: Option<String>,
+    /// Map from line key (`for="L1"`) to translated/transliterated text.
+    pub texts: HashMap<String, TtmlTranslatedText>,
 }
 
 /// Metadata extracted from `<head><metadata>`.
@@ -61,6 +88,10 @@ pub struct TtmlMetadata {
     pub agents: Vec<TtmlAgent>,
     /// Songwriters (`<sourceMetadata><songwriters><songwriter>`).
     pub songwriters: Vec<String>,
+    /// Translation blocks (`<translations><translation>`).
+    pub translations: Vec<TtmlTranslationGroup>,
+    /// Transliteration blocks (`<transliterations><transliteration>`).
+    pub transliterations: Vec<TtmlTranslationGroup>,
 }
 
 /// A timed word or syllable `<span>` inside a TTML `<p>` or background vocal.
@@ -318,6 +349,12 @@ impl TtmlLyrics {
         // State flags
         let mut in_title = false;
         let mut in_songwriter = false;
+        let mut in_agent = false;
+        let mut in_agent_name = false;
+        let mut current_tr_group: Option<(bool, TtmlTranslationGroup)> = None;
+        let mut current_tr_text: Option<(String, String, Vec<TtmlSpan>, Vec<String>)> = None;
+        let mut in_tr_bg = false;
+        let mut current_tr_bg = String::new();
         let mut current_div: Option<TtmlDiv> = None;
         let mut current_p: Option<TtmlLine> = None;
         let mut in_bg_span = false;
@@ -341,7 +378,28 @@ impl TtmlLyrics {
                         "agent" => {
                             if let Some(id) = attr_value(&e, "xml:id")? {
                                 let kind = attr_value(&e, "type")?.unwrap_or_default();
-                                doc.metadata.agents.push(TtmlAgent { id, kind });
+                                doc.metadata.agents.push(TtmlAgent {
+                                    id,
+                                    kind,
+                                    name: None,
+                                });
+                                in_agent = true;
+                            }
+                        }
+                        "name" if in_agent => in_agent_name = true,
+                        "translation" | "transliteration" => {
+                            let is_translit = local == "transliteration";
+                            let group = TtmlTranslationGroup {
+                                lang: attr_value(&e, "xml:lang")?,
+                                kind: attr_value(&e, "type")?,
+                                texts: HashMap::new(),
+                            };
+                            current_tr_group = Some((is_translit, group));
+                        }
+                        "text" if current_tr_group.is_some() => {
+                            if let Some(for_key) = attr_value(&e, "for")? {
+                                current_tr_text =
+                                    Some((for_key, String::new(), Vec::new(), Vec::new()));
                             }
                         }
                         "meta" => {
@@ -391,9 +449,12 @@ impl TtmlLyrics {
                                 text: String::new(),
                             });
                         }
-                        "span" if current_p.is_some() => {
+                        "span" if current_p.is_some() || current_tr_text.is_some() => {
                             let role = attr_value(&e, "ttm:role")?;
-                            if role.as_deref() == Some("x-bg") {
+                            if current_tr_text.is_some() && role.as_deref() == Some("x-bg") {
+                                in_tr_bg = true;
+                                current_tr_bg.clear();
+                            } else if role.as_deref() == Some("x-bg") {
                                 in_bg_span = true;
                                 current_bg_spans.clear();
                                 current_bg_text.clear();
@@ -417,7 +478,11 @@ impl TtmlLyrics {
                         "agent" => {
                             if let Some(id) = attr_value(&e, "xml:id")? {
                                 let kind = attr_value(&e, "type")?.unwrap_or_default();
-                                doc.metadata.agents.push(TtmlAgent { id, kind });
+                                doc.metadata.agents.push(TtmlAgent {
+                                    id,
+                                    kind,
+                                    name: None,
+                                });
                             }
                         }
                         "meta" => {
@@ -436,8 +501,23 @@ impl TtmlLyrics {
                         doc.metadata.title = Some(text.to_string());
                     } else if in_songwriter {
                         doc.metadata.songwriters.push(text.to_string());
+                    } else if in_agent_name {
+                        if let Some(last) = doc.metadata.agents.last_mut() {
+                            last.name = Some(text.to_string());
+                        }
+                    } else if in_tr_bg {
+                        current_tr_bg.push_str(text);
                     } else if let Some((_, _, ref mut span_text)) = active_span {
                         span_text.push_str(text);
+                    } else if let Some((_, ref mut tr_text, ref mut tr_spans, _)) = current_tr_text
+                    {
+                        if !text.is_empty() && text.chars().all(|c| c.is_whitespace()) {
+                            if let Some(last) = tr_spans.last_mut() {
+                                last.trailing_space = true;
+                            }
+                        } else if !text.is_empty() {
+                            tr_text.push_str(text);
+                        }
                     } else if in_bg_span {
                         if !text.is_empty() && text.chars().all(|c| c.is_whitespace()) {
                             if let Some(last) = current_bg_spans.last_mut() {
@@ -471,8 +551,12 @@ impl TtmlLyrics {
                             _ => String::new(),
                         },
                     };
-                    if let Some((_, _, ref mut span_text)) = active_span {
+                    if in_tr_bg {
+                        current_tr_bg.push_str(&ch);
+                    } else if let Some((_, _, ref mut span_text)) = active_span {
                         span_text.push_str(&ch);
+                    } else if let Some((_, ref mut tr_text, _, _)) = current_tr_text {
+                        tr_text.push_str(&ch);
                     } else if in_bg_span {
                         current_bg_text.push_str(&ch);
                     } else if let Some(ref mut p) = current_p {
@@ -493,15 +577,56 @@ impl TtmlLyrics {
                     match local {
                         "title" => in_title = false,
                         "songwriter" => in_songwriter = false,
+                        "name" => in_agent_name = false,
+                        "agent" => in_agent = false,
+                        "text" => {
+                            if let (Some((for_key, text, spans, bg)), Some((_, group))) =
+                                (current_tr_text.take(), current_tr_group.as_mut())
+                            {
+                                let final_text = if spans.is_empty() {
+                                    text.trim().to_string()
+                                } else {
+                                    join_spans(&spans)
+                                };
+                                group.texts.insert(
+                                    for_key,
+                                    TtmlTranslatedText {
+                                        text: final_text,
+                                        spans,
+                                        background_vocals: bg,
+                                    },
+                                );
+                            }
+                        }
+                        "translation" | "transliteration" => {
+                            if let Some((is_translit, group)) = current_tr_group.take() {
+                                if is_translit {
+                                    doc.metadata.transliterations.push(group);
+                                } else {
+                                    doc.metadata.translations.push(group);
+                                }
+                            }
+                        }
                         "span" => {
-                            if let Some((begin, end, text)) = active_span.take() {
+                            if in_tr_bg {
+                                in_tr_bg = false;
+                                if let Some((_, _, _, ref mut bg)) = current_tr_text {
+                                    let trimmed = current_tr_bg.trim().to_string();
+                                    if !trimmed.is_empty() {
+                                        bg.push(trimmed);
+                                    }
+                                }
+                                current_tr_bg.clear();
+                            } else if let Some((begin, end, text)) = active_span.take() {
                                 let span = TtmlSpan {
                                     begin,
                                     end,
                                     text,
                                     trailing_space: false,
                                 };
-                                if in_bg_span {
+                                if let Some((_, _, ref mut tr_spans, _)) = current_tr_text {
+                                    tr_spans.push(span);
+                                } else if in_bg_span {
                                     current_bg_spans.push(span);
                                 } else if let Some(ref mut p) = current_p {
                                     p.spans.push(span);
@@ -749,12 +874,19 @@ impl TtmlLyrics {
                     })
                     .collect();
 
+                let translations =
+                    collect_annotations(&self.metadata.translations, p.key.as_deref());
+                let transliterations =
+                    collect_annotations(&self.metadata.transliterations, p.key.as_deref());
+
                 lines.push(Line {
                     marker,
                     syllables,
                     text,
                     time,
                     vocals,
+                    translations,
+                    transliterations,
                     ln,
                     is_instrumental: false,
                 });
@@ -764,6 +896,26 @@ impl TtmlLyrics {
 
         AdvancedLrc { metadata, lines }
     }
+}
+
+pub(crate) fn collect_annotations(
+    groups: &[TtmlTranslationGroup],
+    key: Option<&str>,
+) -> Vec<LyricText> {
+    let key = match key {
+        Some(k) => k,
+        None => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for group in groups {
+        if let Some(entry) = group.texts.get(key).filter(|e| !e.text.is_empty()) {
+            out.push(LyricText {
+                lang: group.lang.clone(),
+                text: entry.text.clone(),
+            });
+        }
+    }
+    out
 }
 
 fn write_spans(writer: &mut Writer<Cursor<Vec<u8>>>, spans: &[TtmlSpan]) -> Result<(), TtmlError> {
@@ -917,5 +1069,71 @@ mod tests {
             "Morning and night, gotta think this through"
         );
         assert_eq!(alrc.lines[3].vocals.len(), 1);
+    }
+
+    #[test]
+    fn parses_ttml_translations_and_agent_names_in_sicko_mode() {
+        let input = include_str!("../examples/SICKO MODE - Travis Scott.ttml");
+        let ttml = TtmlLyrics::parse(input).unwrap();
+        assert_eq!(ttml.metadata.title.as_deref(), Some("SICKO MODE"));
+        assert_eq!(ttml.metadata.agents.len(), 3);
+        assert_eq!(
+            ttml.metadata.agents[0].name.as_deref(),
+            Some("Travis Scott")
+        );
+        assert_eq!(ttml.metadata.agents[1].name.as_deref(), Some("Drake"));
+
+        assert_eq!(ttml.metadata.translations.len(), 1);
+        let es = &ttml.metadata.translations[0];
+        assert_eq!(es.lang.as_deref(), Some("es"));
+        assert_eq!(
+            es.texts.get("L1").map(|t| t.text.as_str()),
+            Some("Astro, sí")
+        );
+        let l6 = es.texts.get("L6").unwrap();
+        assert_eq!(l6.text, "Traté de enseñarles");
+        assert_eq!(l6.background_vocals, vec!["(Sí)"]);
+
+        let lyrics = crate::Lyrics::from(ttml);
+        assert_eq!(lyrics.lines[0].singer.as_deref(), Some("Drake"));
+        assert_eq!(
+            lyrics.lines[0].translations,
+            vec![LyricText {
+                lang: Some("es".to_string()),
+                text: "Astro, sí".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn parses_ttml_transliterations_in_ugoku_ugoku() {
+        let input = include_str!("../examples/transliteration.ttml");
+        let ttml = TtmlLyrics::parse(input).unwrap();
+        assert_eq!(ttml.language.as_deref(), Some("ja"));
+        assert_eq!(ttml.metadata.title.as_deref(), Some("動く、動く"));
+        assert_eq!(ttml.metadata.translations.len(), 1);
+        assert_eq!(ttml.metadata.transliterations.len(), 1);
+
+        let ja_latn = &ttml.metadata.transliterations[0];
+        assert_eq!(ja_latn.lang.as_deref(), Some("ja-Latn"));
+        let l1 = ja_latn.texts.get("L1").unwrap();
+        assert_eq!(l1.text, "Kyō wa mō hikikaesō kana");
+        assert!(!l1.spans.is_empty());
+
+        let lyrics = crate::Lyrics::from(ttml);
+        assert_eq!(
+            lyrics.lines[0].translations,
+            vec![LyricText {
+                lang: Some("en".to_string()),
+                text: "Maybe we should turn back for today".to_string(),
+            }]
+        );
+        assert_eq!(
+            lyrics.lines[0].transliterations,
+            vec![LyricText {
+                lang: Some("ja-Latn".to_string()),
+                text: "Kyō wa mō hikikaesō kana".to_string(),
+            }]
+        );
     }
 }

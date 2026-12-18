@@ -125,6 +125,16 @@ pub struct LyricVocal {
     pub words: Vec<LyricWord>,
 }
 
+/// A translated or transliterated text variant with an optional language/script tag.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LyricText {
+    /// Optional BCP 47 / ISO 639 language or script tag (e.g. `"fr"`, `"ja-Latn"`).
+    pub lang: Option<String>,
+    /// The translated or transliterated text.
+    pub text: String,
+}
+
 /// A unified synchronized lyric line.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +149,10 @@ pub struct LyricLine {
     pub words: Vec<LyricWord>,
     /// Background vocals on this line.
     pub vocals: Vec<LyricVocal>,
+    /// Translations of this line.
+    pub translations: Vec<LyricText>,
+    /// Transliterations / romanizations of this line.
+    pub transliterations: Vec<LyricText>,
     /// Singer or agent identifier (e.g. `"Future"` or `"v1"`).
     pub singer: Option<String>,
     /// Song section label (e.g. `"Verse"`, `"Chorus"`).
@@ -177,6 +191,32 @@ impl Lyrics {
             LyricsFormat::Ttml => Ok(TtmlLyrics::parse(input)?.into()),
             LyricsFormat::LyricsFile => Ok(LyricsFile::parse(input)?.into()),
         }
+    }
+
+    /// Fold consecutive lines that share the exact same `start` timestamp into
+    /// the first line's `translations` list.
+    ///
+    /// This is useful for bilingual `.lrc` files that represent translations by
+    /// repeating the timestamp on the following line. It is not applied
+    /// automatically during parsing because duplicate timestamps can also
+    /// represent overlapping vocals.
+    pub fn fold_duplicate_timestamps_as_translations(&mut self, lang: Option<&str>) {
+        let mut folded: Vec<LyricLine> = Vec::with_capacity(self.lines.len());
+        for line in self.lines.drain(..) {
+            if let Some(prev) = folded.last_mut().filter(|p| p.start == line.start) {
+                if !line.text.is_empty() {
+                    prev.translations.push(LyricText {
+                        lang: lang.map(str::to_string),
+                        text: line.text,
+                    });
+                }
+                prev.translations.extend(line.translations);
+                prev.transliterations.extend(line.transliterations);
+            } else {
+                folded.push(line);
+            }
+        }
+        self.lines = folded;
     }
 
     /// Return all lines active at `position`.
@@ -299,6 +339,8 @@ impl Lyrics {
                     text: line.text.clone(),
                     time,
                     vocals,
+                    translations: line.translations.clone(),
+                    transliterations: line.transliterations.clone(),
                     ln: idx + 1,
                     is_instrumental: line.is_instrumental,
                 }
@@ -391,6 +433,7 @@ impl Lyrics {
             .map(|(id, kind)| TtmlAgent {
                 id: id.clone(),
                 kind: kind.clone(),
+                name: None,
             })
             .collect();
 
@@ -451,6 +494,8 @@ impl Lyrics {
                 composer_meta,
                 agents,
                 songwriters: self.metadata.songwriters.clone(),
+                translations: Vec::new(),
+                transliterations: Vec::new(),
             },
             divs,
         }
@@ -562,6 +607,8 @@ impl From<AdvancedLrc> for Lyrics {
                     text: line.text,
                     words,
                     vocals,
+                    translations: line.translations,
+                    transliterations: line.transliterations,
                     singer,
                     section: None,
                     marker,
@@ -606,12 +653,14 @@ impl From<TtmlLyrics> for Lyrics {
             }
         }
 
-        let agents = ttml
-            .metadata
-            .agents
-            .into_iter()
-            .map(|a| (a.id, a.kind))
-            .collect();
+        let mut agent_names: HashMap<String, String> = HashMap::new();
+        let mut agents: HashMap<String, String> = HashMap::new();
+        for a in ttml.metadata.agents {
+            if let Some(name) = a.name {
+                agent_names.insert(a.id.clone(), name);
+            }
+            agents.insert(a.id, a.kind);
+        }
 
         let mut lines = Vec::new();
         for div in ttml.divs {
@@ -620,7 +669,16 @@ impl From<TtmlLyrics> for Lyrics {
 
             for p in div.lines {
                 let text = p.full_text();
-                let singer = p.agent.or_else(|| div_agent.clone());
+                let singer = p
+                    .agent
+                    .or_else(|| div_agent.clone())
+                    .map(|id| agent_names.get(&id).cloned().unwrap_or(id));
+                let translations =
+                    crate::ttml::collect_annotations(&ttml.metadata.translations, p.key.as_deref());
+                let transliterations = crate::ttml::collect_annotations(
+                    &ttml.metadata.transliterations,
+                    p.key.as_deref(),
+                );
                 let words = if p.spans.is_empty() {
                     if text.is_empty() {
                         Vec::new()
@@ -687,6 +745,8 @@ impl From<TtmlLyrics> for Lyrics {
                     text,
                     words,
                     vocals,
+                    translations,
+                    transliterations,
                     singer,
                     section: section.clone(),
                     marker: None,
@@ -734,6 +794,8 @@ impl From<LyricsFile> for Lyrics {
                     })
                     .collect(),
                 vocals: Vec::new(),
+                translations: Vec::new(),
+                transliterations: Vec::new(),
                 singer: None,
                 section: None,
                 marker: None,
@@ -815,5 +877,28 @@ plain: |
 
         let reparsed_ttml = ttml.to_ttml();
         assert_eq!(reparsed_ttml.metadata.title.as_deref(), Some("FATIGUES"));
+    }
+
+    #[test]
+    fn folds_duplicate_timestamps_as_translations() {
+        let input = "\
+[00:52.71] {#vocal:No one} nobody gives a fuck
+[00:52.71] {#vocal:Personne} Personne n'en a rien à foutre
+[00:55.00] Next line
+";
+        let mut lyrics = Lyrics::parse(input).unwrap();
+        assert_eq!(lyrics.lines.len(), 3);
+
+        lyrics.fold_duplicate_timestamps_as_translations(Some("fr"));
+        assert_eq!(lyrics.lines.len(), 2);
+        assert_eq!(lyrics.lines[0].text, "nobody gives a fuck");
+        assert_eq!(
+            lyrics.lines[0].translations,
+            vec![LyricText {
+                lang: Some("fr".to_string()),
+                text: "Personne n'en a rien à foutre".to_string(),
+            }]
+        );
+        assert_eq!(lyrics.lines[1].text, "Next line");
     }
 }

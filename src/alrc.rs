@@ -1,5 +1,6 @@
 //! LRC and Advanced LRC (`.lrc` / `.alrc`) parser and serializer.
 
+use crate::LyricText;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt, time::Duration};
@@ -191,6 +192,10 @@ pub struct Line {
     pub time: RawTimestamp,
     /// Background [`Vocal`]s on this line.
     pub vocals: Vec<Vocal>,
+    /// Line translations (`{#tr:...}`).
+    pub translations: Vec<LyricText>,
+    /// Line transliterations / romanizations (`{#tl:...}`).
+    pub transliterations: Vec<LyricText>,
     /// 1-based source line number.
     pub ln: usize,
     /// Whether this line is an `#INSTRUMENTAL` pause marker.
@@ -279,13 +284,17 @@ impl AdvancedLrc {
             return Err(ParseError::new(ln, ParseErrorKind::MissingTimestamp));
         }
 
-        let (clean_text, vocal_strs) = extract_vocals(remaining, ln)?;
-        let is_instrumental = clean_text == "#INSTRUMENTAL";
+        let extracted = extract_inline_tags(remaining, ln)?;
+        let is_instrumental = extracted.text == "#INSTRUMENTAL";
 
         let mut lines = Vec::with_capacity(times.len());
         for time in times {
-            let vocals = vocal_strs.iter().map(|v| Vocal::parse(v, time)).collect();
-            let syllables = Syllable::parse_many(&clean_text, time);
+            let vocals = extracted
+                .vocals
+                .iter()
+                .map(|v| Vocal::parse(v, time))
+                .collect();
+            let syllables = Syllable::parse_many(&extracted.text, time);
             let plain_text = join_syllables(&syllables);
 
             lines.push(Line {
@@ -294,6 +303,8 @@ impl AdvancedLrc {
                 text: plain_text,
                 time,
                 vocals,
+                translations: extracted.translations.clone(),
+                transliterations: extracted.transliterations.clone(),
                 ln,
                 is_instrumental,
             });
@@ -400,6 +411,13 @@ impl AdvancedLrc {
                 out.push('}');
             }
 
+            for tr in &line.translations {
+                write_annotated_tag(&mut out, "tr", tr);
+            }
+            for tl in &line.transliterations {
+                write_annotated_tag(&mut out, "tl", tl);
+            }
+
             out.push('\n');
         }
 
@@ -427,13 +445,62 @@ fn starts_with_timestamp(line: &str) -> bool {
     false
 }
 
-fn extract_vocals(input: &str, ln: usize) -> Result<(String, Vec<String>), ParseError> {
-    const PREFIX: &str = "{#vocal:";
+struct ExtractedTags {
+    text: String,
+    vocals: Vec<String>,
+    translations: Vec<LyricText>,
+    transliterations: Vec<LyricText>,
+}
+
+fn write_annotated_tag(out: &mut String, tag: &str, item: &LyricText) {
+    out.push_str(" {#");
+    out.push_str(tag);
+    out.push(':');
+    if let Some(ref lang) = item.lang {
+        out.push_str(lang);
+        out.push(':');
+    }
+    out.push_str(&item.text);
+    out.push('}');
+}
+
+fn parse_lang_and_text(raw: &str) -> LyricText {
+    if let Some((candidate, rest)) = raw.split_once(':') {
+        let is_lang_code = !candidate.is_empty()
+            && candidate.len() <= 12
+            && candidate
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && (candidate.contains('-')
+                || ((candidate.len() == 2 || candidate.len() == 3)
+                    && candidate.bytes().all(|b| b.is_ascii_lowercase())));
+        if is_lang_code {
+            return LyricText {
+                lang: Some(candidate.to_string()),
+                text: rest.trim_start().to_string(),
+            };
+        }
+    }
+    LyricText {
+        lang: None,
+        text: raw.to_string(),
+    }
+}
+
+fn extract_inline_tags(input: &str, ln: usize) -> Result<ExtractedTags, ParseError> {
+    const TAGS: &[(&str, usize)] = &[("{#vocal:", 0), ("{#tr:", 1), ("{#tl:", 2)];
+
     let mut text = String::new();
     let mut vocals = Vec::new();
+    let mut translations = Vec::new();
+    let mut transliterations = Vec::new();
     let mut rest = input.trim();
 
-    while let Some(start) = rest.find(PREFIX) {
+    while let Some((start, prefix_len, kind)) = TAGS
+        .iter()
+        .filter_map(|&(prefix, kind)| rest.find(prefix).map(|idx| (idx, prefix.len(), kind)))
+        .min_by_key(|&(idx, _, _)| idx)
+    {
         let before = rest[..start].trim_end();
         if !before.is_empty() {
             if !text.is_empty() {
@@ -442,11 +509,17 @@ fn extract_vocals(input: &str, ln: usize) -> Result<(String, Vec<String>), Parse
             text.push_str(before);
         }
 
-        let after_prefix = &rest[start + PREFIX.len()..];
+        let after_prefix = &rest[start + prefix_len..];
         let end = after_prefix.find('}').ok_or_else(|| {
             ParseError::new(ln, ParseErrorKind::InvalidVocal(after_prefix.to_string()))
         })?;
-        vocals.push(after_prefix[..end].to_string());
+        let payload = &after_prefix[..end];
+        match kind {
+            0 => vocals.push(payload.to_string()),
+            1 => translations.push(parse_lang_and_text(payload)),
+            2 => transliterations.push(parse_lang_and_text(payload)),
+            _ => unreachable!(),
+        }
         rest = after_prefix[end + 1..].trim_start();
     }
 
@@ -457,7 +530,12 @@ fn extract_vocals(input: &str, ln: usize) -> Result<(String, Vec<String>), Parse
         text.push_str(rest);
     }
 
-    Ok((text, vocals))
+    Ok(ExtractedTags {
+        text,
+        vocals,
+        translations,
+        transliterations,
+    })
 }
 
 /// LRC timestamp (`mm:ss` or `mm:ss.xx` / `mm:ss.xxx`).
@@ -766,5 +844,38 @@ mod tests {
             assert_eq!(a.syllables, b.syllables);
             assert_eq!(a.is_instrumental, b.is_instrumental);
         }
+    }
+
+    #[test]
+    fn parses_and_round_trips_translations_and_transliterations() {
+        let input =
+            "[00:10.00] こんにちは {#tl:ja-Latn:konnichiwa} {#tr:en:hello} {#tr:Note: greeting}\n";
+        let parsed = AdvancedLrc::parse(input).unwrap();
+        let line = &parsed.lines[0];
+        assert_eq!(line.text, "こんにちは");
+        assert_eq!(
+            line.transliterations,
+            vec![LyricText {
+                lang: Some("ja-Latn".to_string()),
+                text: "konnichiwa".to_string(),
+            }]
+        );
+        assert_eq!(
+            line.translations,
+            vec![
+                LyricText {
+                    lang: Some("en".to_string()),
+                    text: "hello".to_string(),
+                },
+                LyricText {
+                    lang: None,
+                    text: "Note: greeting".to_string(),
+                },
+            ]
+        );
+
+        let reparsed = AdvancedLrc::parse(&parsed.to_lrc()).unwrap();
+        assert_eq!(reparsed.lines[0].translations, line.translations);
+        assert_eq!(reparsed.lines[0].transliterations, line.transliterations);
     }
 }

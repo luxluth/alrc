@@ -536,6 +536,8 @@ impl LyricsFile {
                     text: line.text.clone(),
                     time,
                     vocals: Vec::new(),
+                    translations: Vec::new(),
+                    transliterations: Vec::new(),
                     ln: idx + 1,
                     is_instrumental: false,
                 }
